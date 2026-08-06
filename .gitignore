@@ -1,0 +1,17 @@
+# 环境/密钥（防止误提交）
+.env
+.env.*
+config.json
+cookies*.txt
+*.local
+
+# 调试残留
+stderr.log
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
