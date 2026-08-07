@@ -281,17 +281,19 @@ def update_doc(book: str, doc: str, title: str = "", body_md: str = "") -> str:
         data = _request(mode, "PUT", f"/repos/{b['namespace']}/docs/{d.get('slug')}",
                         payload=payload)
     else:
-        # 网页端更新：先 PUT /docs/{id}/content 写内容，再 PUT /docs/{id}/publish 发布
-        # 注：语雀网页端更新走 lake 格式；这里用 markdown 尝试，失败会报错提示
+        # 网页端更新：PUT /api/docs/{id}，直接提交 markdown 正文。
+        # 实测：/docs/{id}/content 接口只接受 lake 系列格式（还需 body_asl/save_type/
+        # draft_version），markdown 文档无法用它保存；而 PUT /api/docs/{id} 对
+        # markdown 文档一步完成保存+发布，无需 /publish。
         login = _current_user(mode).get("login", "")
         mode.referer = f"https://www.yuque.com/{login}/{b['slug']}"
-        content = {"format": "markdown",
-                   "body": body_md if body_md else d.get("body", ""),
-                   "body_draft": body_md if body_md else d.get("body", "")}
+        old_body = d.get("body") or d.get("sourcecode") or ""
+        payload = {"format": "markdown",
+                   "body": body_md if body_md else old_body,
+                   "body_draft": body_md if body_md else old_body}
         if title:
-            content["title"] = title
-        _request(mode, "PUT", f"/docs/{d.get('id')}/content", payload=content)
-        resp = _request(mode, "PUT", f"/docs/{d.get('id')}/publish", payload={})
+            payload["title"] = title
+        resp = _request(mode, "PUT", f"/docs/{d.get('id')}", payload=payload)
         data = resp.get("data", resp)
         data.setdefault("url", f"https://www.yuque.com/{login}/{b['slug']}/{d.get('slug', '')}")
     return json.dumps(
