@@ -26,6 +26,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
@@ -147,6 +148,27 @@ def _resolve_book(mode: _Mode, book: str) -> dict:
     raise RuntimeError(f"找不到知识库: {book}（可先调用 list_repos 查看可用的 namespace）")
 
 
+def _create_doc(mode: _Mode, b: dict, title: str, body_md: str, slug: str = "") -> dict:
+    """创建文档并返回接口返回的 data（两种模式的请求体不同）"""
+    if mode.name == "token":
+        payload = {"title": title, "body": body_md, "format": "markdown"}
+        if slug:
+            payload["slug"] = slug
+        data = _request(mode, "POST", f"/repos/{b['namespace']}/docs", payload=payload)
+        return data.get("data", data)
+
+    login = _current_user(mode).get("login", "")
+    mode.referer = f"https://www.yuque.com/{login}/{b['slug']}"
+    payload = {"book_id": b["id"], "title": title, "format": "markdown",
+               "body": body_md, "body_draft": body_md, "public": 0}
+    if slug:
+        payload["slug"] = slug
+    resp = _request(mode, "POST", "/docs", payload=payload)
+    data = resp.get("data", resp)
+    data.setdefault("url", f"https://www.yuque.com/{login}/{b['slug']}/{data.get('slug', '')}")
+    return data
+
+
 def _find_doc(mode: _Mode, book_id: int, doc: str) -> dict:
     """定位文档：先按传入的 slug/id 精确查，找不到就在书里按标题匹配"""
     params = {"book_id": book_id}
@@ -162,6 +184,107 @@ def _find_doc(mode: _Mode, book_id: int, doc: str) -> dict:
             if doc in (str(d.get("id")), d.get("slug"), d.get("title")):
                 return d
         raise RuntimeError(f"在知识库 {book_id} 中找不到文档: {doc}")
+
+
+# ---------- 目录（TOC）与图片转存：仅 cookie 模式 ----------
+# 官方 OpenAPI 没有目录挂载和图片转存能力，这两个功能只有网页端内部接口提供。
+
+_MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
+
+
+def _require_cookie(mode: _Mode, feature: str) -> None:
+    if mode.name != "cookie":
+        raise RuntimeError(
+            f"{feature} 依赖语雀网页端内部接口（/api/catalog_nodes、/api/upload/url），"
+            "官方 OpenAPI 没有等价能力，请改用 YUQUE_COOKIE 认证"
+        )
+
+
+def _toc_nodes(mode: _Mode, book_id: int) -> list[dict]:
+    """读取知识库目录树，返回平铺节点列表（含 uuid/level/parent_uuid/child_uuid）"""
+    data = _request(mode, "GET", f"/books/{book_id}/toc")
+    payload = data.get("data") or {}
+    return payload.get("toc") or []
+
+
+def _toc_paths(nodes: list[dict]) -> dict[str, str]:
+    """uuid -> 层级路径，例如 'AI智能体/Jev/参考文章'"""
+    by_uuid = {n["uuid"]: n for n in nodes}
+    paths = {}
+    for n in nodes:
+        names, cur, guard = [], n, 0
+        while cur and guard < 50:
+            names.append(cur.get("title") or "")
+            cur = by_uuid.get(cur.get("parent_uuid") or "")
+            guard += 1
+        paths[n["uuid"]] = "/".join(reversed(names))
+    return paths
+
+
+def _resolve_toc_node(nodes: list[dict], paths: dict[str, str], target: str) -> dict:
+    """把 uuid / 层级路径 / 标题解析成唯一的目录节点
+
+    路径支持写完整路径（'AI智能体/Jev/参考文章'）或任意后缀（'Jev/参考文章'）。
+    """
+    target = (target or "").strip()
+    if not target:
+        raise RuntimeError("target 不能为空：可传目录节点 uuid，或路径如 'Jev/参考文章'")
+
+    for n in nodes:
+        if n.get("uuid") == target:
+            return n
+
+    def norm(s: str) -> str:
+        return s.replace(" ", "")
+
+    t = norm(target)
+
+    def brief(hit: list[dict]) -> str:
+        return "; ".join(f"{paths[n['uuid']]}({n['uuid']})" for n in hit[:10])
+
+    tiers = [
+        [n for n in nodes if norm(paths[n["uuid"]]) == t],
+        [n for n in nodes if norm(paths[n["uuid"]]).endswith("/" + t)],
+        [n for n in nodes if (n.get("title") or "") == target],
+        [n for n in nodes if target in (n.get("title") or "")],
+    ]
+    for hit in tiers:
+        if len(hit) == 1:
+            return hit[0]
+        if len(hit) > 1:
+            raise RuntimeError(
+                f"target 命中 {len(hit)} 个节点，请改用 uuid 或完整路径: {brief(hit)}")
+    raise RuntimeError(f"找不到目录节点: {target}（可先调用 list_toc 查看路径与 uuid）")
+
+
+def _transfer_images(mode: _Mode, b: dict, doc_id: int, body: str) -> dict[str, str]:
+    """把正文里的外链图片逐张转存到语雀 CDN 并回写，返回 {原地址: 新地址}
+
+    任一张失败就抛错且不回写，避免留下半成品正文；已转存的图片自动跳过。
+    """
+    urls = []
+    for m in _MD_IMG_RE.finditer(body):
+        u = m.group(2)
+        if "cdn.nlark.com" not in u and u not in urls:
+            urls.append(u)
+    if not urls:
+        return {}
+
+    mapping = {}
+    for u in urls:
+        resp = _request(mode, "POST", "/upload/url", payload={"url": u})
+        new = (resp.get("data") or {}).get("url")
+        if not new:
+            raise RuntimeError(f"图片转存失败（已成功 {len(mapping)} 张，正文未改动）: {u[:120]}")
+        mapping[u] = new
+
+    for old, new in mapping.items():
+        body = body.replace(old, new)
+    login = _current_user(mode).get("login", "")
+    mode.referer = f"https://www.yuque.com/{login}/{b['slug']}"
+    _request(mode, "PUT", f"/docs/{doc_id}",
+             payload={"format": "markdown", "body": body, "body_draft": body})
+    return mapping
 
 
 # ---------- MCP 工具（下面每个函数都会成为 AI 可调用的工具） ----------
@@ -212,22 +335,7 @@ def create_doc(book: str, title: str, body_md: str, slug: str = "") -> str:
     """
     mode = _resolve_mode()
     b = _resolve_book(mode, book)
-    if mode.name == "token":
-        payload = {"title": title, "body": body_md, "format": "markdown"}
-        if slug:
-            payload["slug"] = slug
-        data = _request(mode, "POST", f"/repos/{b['namespace']}/docs", payload=payload)
-    else:
-        # 网页端创建文档：POST /api/docs，JSON 体（参考 yuque-cookie-plugin）
-        login = _current_user(mode).get("login", "")
-        mode.referer = f"https://www.yuque.com/{login}/{b['slug']}"
-        payload = {"book_id": b["id"], "title": title, "format": "markdown",
-                   "body": body_md, "body_draft": body_md, "public": 0}
-        if slug:
-            payload["slug"] = slug
-        resp = _request(mode, "POST", "/docs", payload=payload)
-        data = resp.get("data", resp)
-        data.setdefault("url", f"https://www.yuque.com/{login}/{b['slug']}/{data.get('slug', '')}")
+    data = _create_doc(mode, b, title, body_md, slug)
     return json.dumps(
         {"id": data.get("id"), "title": data.get("title"), "slug": data.get("slug"),
          "url": data.get("url"), "message": "创建成功"},
@@ -301,6 +409,175 @@ def update_doc(book: str, doc: str, title: str = "", body_md: str = "") -> str:
          "url": data.get("url"), "message": "更新成功"},
         ensure_ascii=False, indent=2,
     )
+
+
+@mcp.tool()
+def list_toc(book: str, keyword: str = "") -> str:
+    """列出知识库的目录（TOC）结构，含每个节点的 uuid、层级与完整路径
+
+    路径形如 "AI智能体/Jev/参考文章"，可直接作为 move_doc_to_toc 的 target。
+
+    Args:
+        book: 知识库标识（list_repos 返回的 namespace、slug、id 或名称均可）
+        keyword: 只返回标题或路径包含该关键字的节点，留空返回全部
+    """
+    mode = _resolve_mode()
+    _require_cookie(mode, "目录读取")
+    b = _resolve_book(mode, book)
+    nodes = _toc_nodes(mode, b["id"])
+    paths = _toc_paths(nodes)
+    kw = (keyword or "").strip()
+    rows = [
+        {"uuid": n["uuid"], "title": n.get("title"), "type": n.get("type"),
+         "doc_id": n.get("doc_id"), "level": n.get("level"), "path": paths[n["uuid"]]}
+        for n in nodes
+        if not kw or kw in (n.get("title") or "") or kw in paths[n["uuid"]]
+    ]
+    return json.dumps(rows, ensure_ascii=False, indent=2)
+
+
+def _mount_doc(mode: _Mode, b: dict, doc_id: int, tgt: dict) -> str | None:
+    """把文档挂到目标目录节点下，返回最终路径（失败返回 None）
+
+    实测 publish_doc 对已发布文档可能只把节点塞到根目录，因此落点必须回读校验，
+    不在目标下时补一次 catalog_nodes/move。
+    """
+    def payload_move(node_uuid: str) -> dict:
+        return {"book_id": b["id"], "node_uuid": node_uuid,
+                "target_book_id": b["id"], "target_uuid": tgt["uuid"]}
+
+    nodes = _toc_nodes(mode, b["id"])
+    existing = next((n for n in nodes if n.get("doc_id") == doc_id), None)
+    if existing:
+        _request(mode, "PUT", "/catalog_nodes/move", payload=payload_move(existing["uuid"]))
+    else:
+        _request(mode, "PUT", "/catalog_nodes/publish_doc", payload={
+            "book_id": b["id"], "doc_id": doc_id, "insert_to_catalog": True,
+            "action": "appendChild", "target_uuid": tgt["uuid"],
+        })
+
+    nodes = _toc_nodes(mode, b["id"])
+    node = next((n for n in nodes if n.get("doc_id") == doc_id), None)
+    if node is not None and node.get("parent_uuid") != tgt["uuid"]:
+        _request(mode, "PUT", "/catalog_nodes/move", payload=payload_move(node["uuid"]))
+        nodes = _toc_nodes(mode, b["id"])
+        node = next((n for n in nodes if n.get("doc_id") == doc_id), None)
+    if node is None or node.get("parent_uuid") != tgt["uuid"]:
+        return None
+    return _toc_paths(nodes)[node["uuid"]]
+
+
+@mcp.tool()
+def move_doc_to_toc(book: str, doc: str, target: str) -> str:
+    """把文档挂到知识库目录的指定节点下：不在目录中则插入，已在目录中则移动
+
+    Args:
+        book: 知识库标识（list_repos 返回的 namespace、slug、id 或名称均可）
+        doc: 文档的 slug、id 或标题
+        target: 目标目录节点，可传 uuid，或层级路径如 "AI智能体/Jev/参考文章"
+    """
+    mode = _resolve_mode()
+    _require_cookie(mode, "目录挂载")
+    b = _resolve_book(mode, book)
+    d = _find_doc(mode, b["id"], doc)
+    nodes = _toc_nodes(mode, b["id"])
+    tgt = _resolve_toc_node(nodes, _toc_paths(nodes), target)
+    before = {n["uuid"]: n for n in nodes}
+
+    path = _mount_doc(mode, b, d.get("id"), tgt)
+    if path is None:
+        raise RuntimeError(f"文档 {d.get('id')} 未能挂到 {target}，请检查该节点是否为目录分组")
+
+    # 回读目录核对有无节点消失（语雀会把空白草稿移入回收站）
+    nodes = _toc_nodes(mode, b["id"])
+    lost = [before[u]["title"] for u in before if u not in {n["uuid"] for n in nodes}]
+    result = {"doc_id": d.get("id"), "title": d.get("title"),
+              "path": path, "message": f"已挂载到 {path}"}
+    if lost:
+        result["warnings"] = [f"本次目录更新后以下节点消失（语雀会把空白草稿移入回收站，可在回收站恢复）: "
+                              + "; ".join(lost[:10])]
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def transfer_doc_images(book: str, doc: str) -> str:
+    """把文档 Markdown 正文里的外链图片转存到语雀 CDN，并回写正文
+
+    适用于从公众号等外站搬来的文章：外链图片常被防盗链或随时间失效。
+    已是语雀 CDN（cdn.nlark.com）的图片会跳过，重复调用无副作用。
+    任一张转存失败则整体中止，不会写入半成品正文。
+
+    Args:
+        book: 知识库标识（list_repos 返回的 namespace、slug、id 或名称均可）
+        doc: 文档的 slug、id 或标题
+    """
+    mode = _resolve_mode()
+    _require_cookie(mode, "图片转存")
+    b = _resolve_book(mode, book)
+    d = _find_doc(mode, b["id"], doc)
+    body = d.get("body") or d.get("sourcecode") or ""
+    if not body.strip():
+        raise RuntimeError(f"文档 {d.get('id')} 正文为空，无法处理（不会写空正文）")
+
+    mapping = _transfer_images(mode, b, d.get("id"), body)
+    if not mapping:
+        return json.dumps({"moved": 0, "message": "正文中没有需要转存的外链图片"},
+                          ensure_ascii=False, indent=2)
+    return json.dumps({"moved": len(mapping), "images": mapping,
+                       "message": "图片已转存到语雀 CDN 并回写正文"},
+                      ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def publish_markdown_file(book: str, path: str, title: str = "", target: str = "",
+                          transfer_images: bool = True) -> str:
+    """从本地 Markdown 文件创建语雀文档，可选挂到目录节点、转存外链图片
+
+    长文（如抓取下来的公众号文章）用这个工具发布：正文直接从文件读，
+    不经过对话传输，既省 token 也不会在转录中丢字。
+
+    Args:
+        book: 知识库标识（list_repos 返回的 namespace、slug、id 或名称均可）
+        path: 本地 Markdown 文件的绝对路径
+        title: 文档标题；留空则取正文第一个 H1，再退化为文件名
+        target: 目标目录节点（uuid 或路径如 "Jev/参考文章"）；留空则只创建不挂目录
+        transfer_images: 是否把正文里的外链图片转存到语雀 CDN
+    """
+    mode = _resolve_mode()
+    if transfer_images or target:
+        _require_cookie(mode, "图片转存/目录挂载")
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise RuntimeError(f"找不到 Markdown 文件: {p}")
+    body = p.read_text(encoding="utf-8")
+    if not body.strip():
+        raise RuntimeError(f"文件内容为空: {p}")
+    if not title:
+        m = re.search(r"^#\s+(.+)$", body, re.M)
+        title = m.group(1).strip() if m else p.stem
+
+    b = _resolve_book(mode, book)
+    data = _create_doc(mode, b, title, body)
+    doc_id = data.get("id")
+    result = {"id": doc_id, "title": title, "slug": data.get("slug"),
+              "url": data.get("url"), "toc_path": None, "images_transferred": 0}
+
+    # 先挂目录再转图：转图会 PUT 正文，顺序反了容易和目录状态打架
+    if target:
+        nodes = _toc_nodes(mode, b["id"])
+        tgt = _resolve_toc_node(nodes, _toc_paths(nodes), target)
+        path = _mount_doc(mode, b, doc_id, tgt)
+        if path is None:
+            raise RuntimeError(
+                f"文档 {doc_id} 已创建，但未能挂到 {target}，可用 move_doc_to_toc 重试")
+        result["toc_path"] = path
+
+    if transfer_images:
+        result["images_transferred"] = len(_transfer_images(mode, b, doc_id, body))
+
+    result["message"] = "发布成功"
+    return json.dumps(result, ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":

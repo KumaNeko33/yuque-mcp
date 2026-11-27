@@ -3,7 +3,7 @@
 
 验证内容：
     1. initialize 握手（MCP 协议第一步）
-    2. tools/list 能列出 6 个工具
+    2. tools/list 能列出 10 个工具
     3. tools/call 实际调用 get_user：
        - token 模式（假 token）→ 预期语雀返回 401
        - cookie 模式（假 cookie）→ 预期语雀返回 401/403
@@ -50,7 +50,7 @@ def run_session(extra_env: dict, label: str) -> str:
     proc.stdin.flush()
     resp = send({"jsonrpc": "2.0", "method": "tools/list", "params": {}})
     tools = resp["result"]["tools"]
-    assert len(tools) == 6, f"[{label}] 工具数量不对: {[t['name'] for t in tools]}"
+    assert len(tools) == 10, f"[{label}] 工具数量不对: {[t['name'] for t in tools]}"
 
     # 调用 get_user，观察返回
     resp = send({"jsonrpc": "2.0", "method": "tools/call",
